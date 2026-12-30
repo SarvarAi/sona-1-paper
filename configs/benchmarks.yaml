@@ -1,0 +1,77 @@
+# The public benchmarks of the paper: where each one is downloaded from, and how the test files
+# are built from it.
+#
+#   python scripts/download_benchmarks.py     # into data/raw/<id>/files
+#   python scripts/build_benchmarks.py        # into data/eval/eval-v1.0-public, then checked
+#
+# Every revision is a full commit hash (FLORES-200: the SHA-256 of the archive), so the files
+# you build are byte for byte the ones the paper used; build_benchmarks.py checks this against
+# configs/eval-v1.0-benchmarks.sha256. Each dataset keeps its own licence: read its card.
+version: eval-v1.0-public
+raw_dir: data/raw
+eval_dir: data/eval/eval-v1.0-public
+
+sources:
+  - id: bench-uzlib
+    repo_id: tahrirchi/uzlib
+    revision: 96bc722443f4522d480e95a2f8b32adb2dff0d5f
+    allow_patterns: ["data/*.parquet", "README.md"]
+  - id: bench-tumlu-uzbek
+    repo_id: jafarisbarov/TUMLU-mini
+    revision: 3523de73e1d1d784118d328f40b49d53afd6f334
+    allow_patterns: ["uzbek/*.parquet", "README.md"]
+  - id: bench-mmlu-uz
+    repo_id: murodbek/MMLU-uz
+    revision: e717aa1ef2fe7066276887b76fedc475ad7220e8
+    allow_patterns: ["data/*.parquet", "README.md"]
+  - id: bench-sentiment
+    repo_id: behbudiy/uzbek-sentiment-analysis
+    revision: 000b53e8d1f372f7219dfdcbe3d9303b1dd02194
+    allow_patterns: ["data/*.parquet", "README.md"]
+  - id: bench-news-topic
+    repo_id: risqaliyevds/uzbek-zero-shot-classification
+    revision: a4ad4607a7c1ffe492fe1420a05fb6c7b6165383
+    allow_patterns: ["data/*.parquet", "README.md"]
+  - id: bench-mmlu-en
+    repo_id: cais/mmlu
+    revision: c30699e8356da336a370243923dbaf21066bb9fe
+    allow_patterns: ["all/test-*.parquet", "all/dev-*.parquet", "all/validation-*.parquet", "README.md"]
+  - id: bench-mera-ru
+    repo_id: MERA-evaluation/MERA
+    revision: 15c0e5b8e27551b50aa27f5497074810c8740661
+    allow_patterns: ["data/*", "README.md"]
+  - id: bench-belebele-uz
+    repo_id: facebook/belebele
+    revision: c8e56b6fb6e58e7000e648ffb8828375ac7c059b
+    allow_patterns: ["data/uzn_Latn.jsonl", "data/rus_Cyrl.jsonl", "data/eng_Latn.jsonl", "README.md"]
+  - id: bench-sib200-uz
+    repo_id: Davlan/sib200
+    revision: 38977a667f6fc264d5c26ec57a01e16db040b358
+    allow_patterns: ["data/uzn_Latn/*", "data/rus_Cyrl/*", "data/eng_Latn/*", "README.md"]
+  - id: bench-include-uz
+    repo_id: CohereLabs/include-base-44
+    revision: d2e1f6015f67a43c02a9a68db98e2298e2d6a660
+    allow_patterns: ["Uzbek/*", "Russian/*", "README.md"]
+  # One public file, not on the Hub: its address and the SHA-256 of the archive.
+  - id: bench-flores200
+    url: https://dl.fbaipublicfiles.com/nllb/flores200_dataset.tar.gz
+    sha256: b8b0b76783024b85797e5cc75064eb83fc5288b41e9654dabc7be6ae944011f6
+
+# Options of the loaders in src/sona/eval/benchmarks.py (the same as for the paper).
+benchmarks:
+  uzlib:
+  tumlu_uz:
+  mmlu_uz:
+  mmlu_en:
+  rummlu:
+  belebele:
+  include:
+  sib200:
+  flores200:
+  sentiment:
+    seed: 20261208
+    dev_size: 200
+  news_topic:
+    seed: 20261208
+    dev_size: 500
+    subset_size: 5000

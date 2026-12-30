@@ -1,0 +1,418 @@
+% Research paper about Sona-1, a standalone preprint in the ACL template (owner's decision of
+% 2026-12-30: no workshop submission; the paper is kept on the author's GitHub).
+% Build: see README.md in this folder. Every number in this file comes from a logged run;
+% the source of each table is named in a comment above it.
+\documentclass[11pt]{article}
+
+% "preprint": the ACL layout with the author's name and page numbers, no line numbers.
+\usepackage[preprint]{acl}
+
+\usepackage{times}
+\usepackage{latexsym}
+\usepackage[T1]{fontenc}
+\usepackage[utf8]{inputenc}
+\usepackage{microtype}
+\usepackage{inconsolata}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{amssymb}
+\usepackage{xcolor}
+
+% Markers of the paired bootstrap in Table 5.
+\newcommand{\win}{\,{\scriptsize$\blacktriangle$}}   % Sona clearly better
+\newcommand{\lose}{\,{\scriptsize$\triangledown$}}   % Sona clearly worse
+% Open items; none may be left in the finished paper (grep todo).
+\newcommand{\todo}[1]{{\color{red}\textbf{[TODO: #1]}}}
+\newcommand{\ra}{$\rightarrow$}
+\newcommand{\sona}{Sona-1}
+
+\title{What a 1B Model Gains and Loses: Adapting Gemma~3 to Uzbek\\under an On-Device Budget}
+
+\input{authors}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+Language models small enough to run offline on a phone are weak in Uzbek, and little is known about what adapting one buys and what it costs. We adapt Gemma~3~1B to Uzbek under a fixed budget (a 4-bit file of at most 1\,GB, at most 1.2\,GB of memory) using only free-tier GPUs: full-parameter continued pretraining on 500M tokens (75\% Uzbek, with English and Russian replay), then supervised fine-tuning on 42k examples for Uzbek question answering, Russian--Uzbek translation, summarization and Latin--Cyrillic conversion. The resulting model, \sona{}, is an 806\,MB file with a peak memory of 1.1\,GB on a laptop CPU. On a frozen, decontaminated test suite it cuts Uzbek bits per byte by a third, raises FLORES Russian\ra{}Uzbek chrF++ from 14.8 to 38.7, and converts between the two scripts with about 2\% character errors, where seven other Uzbek models of 1.2--8B parameters make 5--102\%. It gains no knowledge: on Uzbek MMLU, INCLUDE and Belebele it stays near chance and trails every model of 2B parameters or more by 11--41 points, and a model judge finds about half of its summaries unfaithful although they score the best ROUGE-L. We also document three measurement traps for Uzbek: a skewed answer key, tokenizers that silently delete Cyrillic, and a summary metric that rewards short leads. The model has not yet been rated by native speakers or tested on a phone.
+\end{abstract}
+
+% =====================================================================================
+\section{Introduction}
+
+Uzbek is written in two scripts, Latin and Cyrillic, and lives in daily contact with Russian. A model that helps Uzbek speakers with everyday tasks (answering questions, translating from Russian, converting between the scripts, summarizing a message) is most useful if it runs on the phones people already own and keeps working without a network. That rules out the multi-billion-parameter Uzbek models released so far and leaves models of about one billion parameters, which are weak in Uzbek: the best of five such base models we measured reaches 14.8 chrF++ on FLORES Russian\ra{}Uzbek.
+
+The usual way to give an existing model a new language is continued pretraining (CPT) on text in that language followed by supervised fine-tuning (SFT) \citep{gururangan-etal-2020-dont,ibrahim2024continual}. It has recently been applied to Turkish \citep{bayar-etal-2026-building}, Kazakh \citep{koto2025sherkala}, Azerbaijani \citep{isbarov-etal-2024-open} and Tajik \citep{saidzoda2026tajik}, mostly at 2B parameters or more. At 1B parameters capacity is tight, and it is not clear which abilities the adaptation can buy and which it cannot.
+
+We report one such adaptation end to end, for a model we call \sona{}, including what did not work. All numbers come from logged runs on a test suite frozen before training. Our contributions are:
+\begin{itemize}
+\setlength\itemsep{0pt}
+\item a recipe for adapting a 1B model to Uzbek on free-tier GPUs under a phone budget, with ablations of LoRA against full fine-tuning, learning rate and replay share (\S\ref{sec:training});
+\item an evaluation on public Uzbek benchmarks of knowledge, reading, understanding and translation, plus script conversion and summarization tests built from public text, scored in letter and answer-text formats and decontaminated against the training data (\S\ref{sec:eval});
+\item a comparison with the base model and eight other Uzbek models from 1.2B to 8B parameters, with paired bootstrap intervals (\S\ref{sec:results});
+\item an analysis of what the adaptation buys (generation in both scripts and Russian--Uzbek translation) and what it does not (knowledge, faithful summaries), and of three measurement traps that can mislead Uzbek evaluations (\S\ref{sec:discussion}).
+\end{itemize}
+
+% =====================================================================================
+\section{Related Work}
+
+\paragraph{Uzbek and Turkic language models.} Work on Uzbek has produced corpora, such as the web crawls and books of \citet{tahrirchi_crawl} and a 6-billion-word corpus released by the Ministry of Digital Technologies \citep{ministrycorpus}, and benchmarks: UzLiB for Uzbek linguistics \citep{shopulatov2025uzlib}, TUMLU for school subjects in Turkic languages \citep{isbarov-etal-2025-tumlu}, a translated MMLU \citep{mmluuz}, and UzBLiMP for grammatical minimal pairs in three alphabets \citep{norbaev2026uzblimp}. Karde\c{s}-NLU \citep{senel-etal-2024-kardes} and the survey of \citet{veitsman2024turkic} cover Turkic languages more broadly. Openly released Uzbek generative models include MustaqiLLM (5.2B; \citealp{mustaqillm}), NeuronAI-2B \citep{neuronai2b}, the alloma series \citep{alloma} and Uzbek fine-tunes of Llama and Mistral \citep{behbudiy_models,bxod_llama}; most are documented only on their model pages. Closest to us in method are the Turkish model of \citet{bayar-etal-2026-building}, built by continual pretraining and parameter-efficient adaptation, and the Tajik model of \citet{saidzoda2026tajik}, which also reports what CPT takes away. We add a phone-sized model and a side-by-side test of the released Uzbek models.
+
+\paragraph{Language adaptation and forgetting.} Continued pretraining shifts a model towards new data at the risk of forgetting old abilities; replaying a share of the original data and re-warming the learning rate reduce the loss \citep{ibrahim2024continual}. For language adaptation, \citet{elhady-etal-2025-emergent} show that English replay barely changes validation perplexity but matters for downstream in-context abilities. We measure forgetting both ways, by bits per byte and by English and Russian benchmarks. Our instruction data is partly written by a larger open model from our own corpus passages, in the spirit of Self-Instruct \citep{wang-etal-2023-self-instruct}; multilingual human-written alternatives such as Aya \citep{singh-etal-2024-aya} contain little Uzbek task data of the kinds we need.
+
+\paragraph{Small models and evaluation.} Sub-billion and 1B models are built for on-device use \citep{liu2024mobilellm,gemma3}, but tokenizers spend far more tokens on some languages than on others \citep{rust-etal-2021-good,petrov2023tokenizers}, which costs speed and context on a phone. Small models also handle the multiple-choice letter format poorly and favour some letters \citep{zheng2024selection}; OLMES \citep{gu-etal-2025-olmes} therefore scores small models with cloze formulations. We report both and add a letter score that is not inflated by an uneven answer key (\S\ref{sec:discussion}).
+
+% =====================================================================================
+\section{Budget and Base Model}
+\label{sec:base}
+
+\paragraph{Budget.} We target Android phones with 4\,GB of memory, of which an app can count on roughly a quarter. This gives a 4-bit model file of at most 1\,GB, a peak memory of at most 1.2\,GB at 2,048--4,096 tokens of context, and inference in llama.cpp \citep{llamacpp} with no network.
+
+\paragraph{Candidates.} Five base models fit this budget and allow commercial use: Gemma~3~1B \citep{gemma3}, Qwen3.5-0.8B, Qwen3-0.6B, LFM2.5-1.2B and MiniCPM5-1B. We measured each on the test suite of \S\ref{sec:eval} before any training (Table~\ref{tab:base}). Gemma~3~1B had the lowest Uzbek bits per byte, the best translation in all six directions, the best script conversion and the cheapest tokenizer (2.95 tokens per Latin and 3.23 per Cyrillic Uzbek word), and lost the least quality at 4 bits. Qwen3.5-0.8B was far better at the multiple-choice letter format (English MMLU 52.6 against 25.4), but the two are level when each answer's text is scored (36.7 and 36.4), so we judged its lead to be mostly answer format, which instruction tuning teaches. Every candidate needs more than 2.5 tokens per Uzbek word; MustaqiLLM, with its own tokenizer, needs 1.79. We kept Gemma's tokenizer, so \sona{} reads about 1.7 times as many tokens as MustaqiLLM for the same Uzbek text.
+
+% Source: reports/base_model_selection.md (tables 3.1, 3.3, 3.4, 3.7).
+\begin{table}[t]
+\centering
+\small
+\setlength{\tabcolsep}{3.2pt}
+\begin{tabular}{@{}lrrrrrr@{}}
+\toprule
+Model & Par. & Tok/w & BPB & ru\ra{}uz & CER & Q4 \\
+\midrule
+Gemma 3 1B   & 1.00 & \textbf{2.95} & \textbf{1.23} & \textbf{14.8} & \textbf{27.1} & 0.81 \\
+Qwen3.5-0.8B & 0.75 & 3.33 & 1.45 & 13.9 & 59.5 & 0.55 \\
+Qwen3-0.6B   & 0.60 & 3.38 & 1.73 & 11.0 & 58.5 & \textbf{0.40} \\
+LFM2.5-1.2B  & 1.17 & 3.44 & 2.60 &  5.9 & 141.3 & 0.73 \\
+MiniCPM5-1B  & 1.08 & 3.49 & 1.79 &  7.9 & 64.7 & 0.69 \\
+\bottomrule
+\end{tabular}
+\caption{Base models before training. Par.: parameters (B). Tok/w: tokens per Latin Uzbek word. BPB: bits per byte on held-out Latin Uzbek. ru\ra{}uz: FLORES chrF++ (3-shot). CER: Latin\ra{}Cyrillic character error rate (\%). Q4: Q4\_K\_M file (GB).}
+\label{tab:base}
+\end{table}
+
+% =====================================================================================
+\section{Data}
+\label{sec:data}
+
+\paragraph{Pretraining corpus.} We collected eleven text sources: for Uzbek, the Ministry corpus \citep{ministrycorpus}, the Tahrirchi web crawl \citep{tahrirchi_crawl}, the Uzbek parts of FineWeb-2 (Latin and Cyrillic; \citealp{penedo2025fineweb2}) and HPLT~2.0 \citep{burchell-etal-2025-expanded}, Uzbek Wikipedia and a news collection \citep{uznews}; for replay, English FineWeb-Edu and Wikipedia, and Russian FineWeb-2 and Wikipedia. A pipeline of rule-based language identification, script detection with normalization of the many apostrophe characters to the modifier letters of o\textquoteleft, g\textquoteleft{} and \textquoteright, quality filters, exact and MinHash near-duplicate removal \citep{broder1997minhash} across sources, and masking of phone, card, passport and personal ID numbers reduced 12.6M documents (8.77B words) to 7.72M documents (6.68B words). Decontamination indexes every test text of \S\ref{sec:eval} by its 13-word sequences \citep{brown2020gpt3}, ignores sequences found in more than ten documents (law titles, stock phrases), cuts shared passages and drops a document when they make up a fifth of it; it removed 1\% of the words. From the cleaned corpus we drew a pool of 801M words in 23 strata with quotas, and from it a training mix of 510M Gemma tokens: 75\% Uzbek (two thirds Latin), 15\% English and 10\% Russian. Uzbek is 46\% web text, 14\% books and 13\% news; 28.5\% of the Uzbek words come from the Ministry corpus, whose texts remain under their authors' copyright.
+
+\paragraph{Instruction data.} We built 42,191 SFT examples for four of the five tasks we target (Table~\ref{tab:sft}); none of them is a test item. Question answering pairs were written by Gemma~3~27B (instruction-tuned, 4-bit) from passages of our own corpus, then filtered for format, spelling against a word list of the corpus, and claims about current events that the passage dates. Translation pairs come from OPUS Wikimedia and Tatoeba \citep{tiedemann-2012-parallel,tiedemann-2020-tatoeba}, plus 6,516 everyday Russian sentences from Tatoeba translated by the same teacher. Summaries use the lead paragraph or headline of Uzbek news articles \citep{uznews} as the target, kept only if each sentence shares at least half of its longer words with the article. Script conversion pairs come from Cyrillic web sentences converted by a rule-based converter, with edge cases (ye/yo/yu/ya, ts, \textquoteright, loanwords) over-represented. We added Uzbek chat, answers of a requested length, ``who are you'' exchanges and 2,473 multi-turn conversations stitched from the other examples. We have no SMS fraud or safety training data yet: both are to be written by people, and the Gemma use policy rules out generating scam texts with the teacher.
+
+% Source: reports/eval/sona-v1.0-candidate-2.md (header table); configs/data/sft_data_v1.3.yaml.
+\begin{table}[t]
+\centering
+\small
+\begin{tabular}{@{}lrl@{}}
+\toprule
+Part & Examples & Source of the target \\
+\midrule
+Q\&A (T1)            & 17,012 & Gemma 3 27B, filtered \\
+Translation (T2)     &  9,882 & OPUS; Tatoeba + teacher \\
+Summaries (T3)       &  6,946 & news lead or headline \\
+Script (T4)          &  3,550 & rule-based converter \\
+Multi-turn mix       &  2,473 & stitched from the above \\
+Chat                 &  1,294 & Gemma 3 27B, filtered \\
+Self-description     &  1,034 & Gemma 3 27B, fixed facts \\
+\midrule
+Total                & 42,191 & 20.5M tokens \\
+\bottomrule
+\end{tabular}
+\caption{Supervised fine-tuning data of \sona{}.}
+\label{tab:sft}
+\end{table}
+
+% =====================================================================================
+\section{Training}
+\label{sec:training}
+
+All training ran on free-tier Kaggle notebooks with two NVIDIA T4 GPUs (16\,GB each), data-parallel, with float32 weights and float16 autocast because Gemma~3 overflows in plain float16. Sessions are capped at 12 hours, so runs checkpoint and resume across sessions. Full fine-tuning processed about 2,000 tokens per second, 3.5 times slower than the $6ND$-based estimate we had planned with.
+
+\paragraph{Ablations.} Six runs of 50M tokens each (64 rows of 2,048 tokens per step, cosine schedule, AdamW; Table~\ref{tab:abl}) compared LoRA (rank 64, all linear layers) with full fine-tuning of every weight but the embeddings (8-bit AdamW; \citealp{dettmers2022optim}), three learning rates, and a heavier replay mix. Full fine-tuning lowered Uzbek bits per byte much more than LoRA (by 20--25\% against 13\%) at 8\% more time. The learning rate traded Uzbek against English and Russian: at $10^{-4}$ both replay languages ended worse than the base model, at $5\cdot10^{-5}$ neither did. Raising the replay share from 25\% to 35\% helped English and Russian far less than lowering the learning rate. Leaving out the Ministry corpus (with LoRA) cost 1.8--2.9\% on Ministry-style text and under 1\% on every other source.
+
+% Source: reports/phase3a_ablations.md, section 3 (reports/run_records/train/cpt-abl-gemma-w{1,2}/).
+\begin{table}[t]
+\centering
+\small
+\setlength{\tabcolsep}{4pt}
+\begin{tabular}{@{}llrrrr@{}}
+\toprule
+Method & LR / mix & uz & en & ru & GPU-h \\
+\midrule
+LoRA & 2e-4         & $-$12.9 & $-$1.6 & $-$1.1 & 13.7 \\
+LoRA & 2e-4, no Min. & $-$11.6 & $-$1.6 & $-$1.1 & 13.1 \\
+Full & 3e-5         & $-$20.0 & $-$1.5 & $-$0.9 & 14.8 \\
+Full & \textbf{5e-5} & $-$22.3 & $-$0.9 & $-$0.1 & 14.0 \\
+Full & 1e-4         & $-$24.7 & $+$1.2 & $+$2.3 & 14.7 \\
+Full & 1e-4, replay 35\% & $-$23.8 & $+$0.8 & $+$1.4 & 14.2 \\
+\bottomrule
+\end{tabular}
+\caption{CPT ablations on 50M tokens: change in validation bits per byte against the base model (\%, lower is better). uz: mean of Latin and Cyrillic. ``no Min.'': without the Ministry corpus. Bold: chosen.}
+\label{tab:abl}
+\end{table}
+
+\paragraph{Continued pretraining.} The main run trained all non-embedding weights (698M of 1.0B) on the 500M-token mix at a learning rate of $5\cdot10^{-5}$ with 100 warm-up steps and cosine decay to 10\%, 3,815 steps in seven sessions: 68.7 hours, or 137.5 GPU-hours. A guard stopped the run if English or Russian got more than 3\% worse twice in a row; it never fired. Validation bits per byte fell by 33.3\% for Latin and 34.7\% for Cyrillic Uzbek and ended 0.1\% and 1.2\% lower for English and Russian, after a rise of up to 3.1\% for Russian in the first fifth of training (Figure~\ref{fig:cpt}).
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\columnwidth]{figures/cpt_bpb.pdf}
+\caption{Change in validation bits per byte during continued pretraining, relative to Gemma~3~1B (one evaluation every 12.6M tokens; 200k tokens per language).}
+\label{fig:cpt}
+\end{figure}
+
+\paragraph{Supervised fine-tuning.} We fine-tuned the CPT model on the data of Table~\ref{tab:sft} in Gemma's chat format, half of the examples with an Uzbek system prompt: full fine-tuning, one epoch (a second epoch over-fitted in a pilot run), learning rate $10^{-5}$, 16 packed rows of 2,048 tokens per step with position ids reset at each example, loss on the answers only. The run took 626 steps and 3.2 hours (6.5 GPU-hours); validation answer loss fell from 1.76 to 0.79. An earlier checkpoint, c1, used the same recipe on 40,094 examples without the everyday sentences, length, self-description and multi-turn parts; \sona{} is the second one.
+
+% =====================================================================================
+\section{Evaluation}
+\label{sec:eval}
+
+\paragraph{Test suite.} Before any training we froze a test suite with checksums. Uzbek knowledge and reading: UzLiB (1,861 items; \citealp{shopulatov2025uzlib}), TUMLU-mini Uzbek (700; \citealp{isbarov-etal-2025-tumlu}), MMLU-Uz \citep{mmluuz}, INCLUDE Uzbek (551; \citealp{romanou2024include}) and Belebele Uzbek (900; \citealp{bandarkar-etal-2024-belebele}). Understanding: binary sentiment \citep{uzsentiment}, 10-class news topics \citep{uznewstopic} and SIB-200 (204; \citealp{adelani-etal-2024-sib}). Translation: FLORES-200 devtest (1,012 sentences; \citealp{nllb2022}) in four directions. Script conversion: 1,000 Cyrillic sentences from web text and the Ministry corpus, half random and half chosen for edge cases, each converted in both directions; the references come from our rule-based converter. Summarization: 200 articles, 150 in Latin from a public news collection \citep{uznews} and 50 in Cyrillic from FineWeb-2, with the title and lead as reference. Language modelling: 1,000 Latin and 1,000 Cyrillic Uzbek documents plus 300 English and 300 Russian. Forgetting: English MMLU \citep{hendrycks2021mmlu}, Russian MMLU, and the English and Russian versions of Belebele, INCLUDE and SIB-200. MMLU, sentiment and news topics use fixed stratified samples of 2,000 items.
+
+\paragraph{Not in the main results.} We also wrote two task sets with the help of an LLM: 200 Russian--Uzbek sentence pairs from banking, government services, health and everyday life, and 500 SMS messages labelled as fraud, suspicious or safe. No native speaker has checked them, so we report them only in Appendix~\ref{app:unchecked} and draw no conclusions from them. No native speaker rated the model's answers either: this paper has no human evaluation.
+
+\paragraph{Scoring.} Multiple-choice tests are scored two ways: the answer letter after five solved examples (three for Belebele), and the answer text, where the model scores each option's text with no examples, normalized by its length in bytes. Classification scores each label word after two to four examples. Generation uses greedy decoding; base models see three solved examples for translation and one for summaries, chat models are also asked in their own chat format with an Uzbek or an English instruction, and each model is scored with its best way of being asked. Translation is scored with chrF++ \citep{popovic-2017-chrf} and BLEU in sacreBLEU \citep{post-2018-call}, script conversion with the character error rate (CER) and summaries with ROUGE-L \citep{lin-2004-rouge} against the article's title and lead. All apostrophe variants are mapped to one sign before scoring. Language modelling is reported in bits per byte, which compares models with different tokenizers. The harness reproduces published English MMLU scores within 0.4 points for Qwen3-0.6B and Llama~3.2~1B. For gaps between two models we draw the test rows 1,000 times with replacement, the same rows for both, and call a gap clear when 95\% of the draws agree in sign \citep{koehn-2004-statistical}.
+
+% =====================================================================================
+\section{Results}
+\label{sec:results}
+
+\subsection{What adaptation changed}
+
+Table~\ref{tab:main} follows the model through its two training stages and sets it beside MustaqiLLM, a 5.2B Uzbek model. CPT made the model a much better Uzbek language model (Latin bits per byte 1.232\ra{}0.824) without hurting English or Russian bits per byte; its effect on few-shot generation was mixed (English\ra{}Uzbek +14 chrF++, Russian\ra{}Uzbek $-$1.5). SFT then lifted translation in all four FLORES directions, by 24 chrF++ points for Russian\ra{}Uzbek over the base model, and brought script conversion from 22--27\% to about 2\% wrong characters. With a fifth of its parameters, \sona{} is ahead of MustaqiLLM in all four FLORES directions, on script conversion, news topics and SIB-200, and slightly on sentiment.
+
+Knowledge did not move. On TUMLU, MMLU-Uz, INCLUDE and Belebele the answer-text scores stay between 24 and 32\% at every stage (chance is 25), and MustaqiLLM is ahead on all four. The apparent fall of TUMLU from 39.6 to 28.4 with answer letters is an artefact of its answer key (\S\ref{sec:discussion}). English and Russian lost some ground on the benchmarks although their bits per byte held: English MMLU fell by 2.8 points with answer texts, Belebele English by 4.4 and SIB-200 English by 8.8.
+
+% Source: reports/eval/sona-v1.0-candidate-2.md section 4 (run sft-eval-v1.1 for Sona-1;
+% base-compare-v1.0 and sft-eval-v1.0 for the other columns, same protocol); TUMLU
+% balanced letter scores recomputed from the saved predictions (data/eval/runs/*/tumlu_uz.jsonl).
+\begin{table}[t]
+\centering
+\small
+\setlength{\tabcolsep}{3.5pt}
+\begin{tabular}{@{}lrrrr@{}}
+\toprule
+ & Base & +CPT & \sona{} & Must. \\
+\midrule
+\multicolumn{5}{@{}l}{\emph{Bits per byte} ($\downarrow$)} \\
+Uzbek Latin    & 1.232 & 0.824 & 0.854 & \textbf{0.676} \\
+Uzbek Cyrillic & 0.758 & 0.492 & 0.507 & \textbf{0.443} \\
+English        & 0.782 & 0.782 & 0.790 & 1.001 \\
+\multicolumn{5}{@{}l}{\emph{Translation, chrF++}} \\
+FLORES ru\ra{}uz & 14.8 & 13.3 & \textbf{38.7} & 29.5 \\
+FLORES uz\ra{}ru & 29.3 & 29.9 & \textbf{35.2} & 18.2 \\
+FLORES en\ra{}uz & 19.6 & 33.7 & \textbf{40.6} & 32.2 \\
+FLORES uz\ra{}en & 38.4 & 41.7 & \textbf{47.0} & 28.8 \\
+\multicolumn{5}{@{}l}{\emph{Script CER, \% ($\downarrow$); summaries}} \\
+Cyrillic\ra{}Latin & 21.9 & 28.4 & \textbf{2.5} & 34.6 \\
+Latin\ra{}Cyrillic & 27.1 & 17.0 & \textbf{2.2} & 91.0 \\
+Summaries ROUGE-L  & 9.2 & 8.7 & \textbf{12.3} & 4.7 \\
+\multicolumn{5}{@{}l}{\emph{Knowledge, answer text, \% (chance 25)}} \\
+UzLiB          & 49.7 & 63.1 & 62.2 & \textbf{63.4} \\
+TUMLU          & 25.7 & 25.3 & 24.4 & \textbf{27.7} \\
+MMLU-Uz        & 27.3 & 28.3 & 28.1 & \textbf{30.3} \\
+INCLUDE-Uz     & 26.1 & 30.9 & 28.5 & \textbf{35.2} \\
+Belebele-Uz    & 30.1 & 30.8 & 31.9 & \textbf{32.2} \\
+TUMLU, letter  & 39.6 & 18.1 & 28.4 & 31.1 \\
+\quad balanced & 29.6 & 26.2 & 28.2 & 23.0 \\
+\multicolumn{5}{@{}l}{\emph{Understanding, accuracy \%}} \\
+Sentiment      & 55.5 & 75.8 & \textbf{80.8} & 78.8 \\
+SIB-200 Uz     & 44.6 & 32.4 & \textbf{50.0} & 26.0 \\
+\multicolumn{5}{@{}l}{\emph{Forgetting, \%}} \\
+MMLU-En, text  & \textbf{36.4} & 34.3 & 33.6 & 30.5 \\
+Belebele-En, text & \textbf{44.6} & 39.6 & 40.2 & 33.6 \\
+SIB-200 En     & \textbf{65.2} & 51.5 & 56.4 & 35.3 \\
+\bottomrule
+\end{tabular}
+\caption{Gemma 3 1B (Base), after continued pretraining (+CPT), after fine-tuning (\sona{}) and MustaqiLLM 5.2B (Must.), same prompts (few-shot). Best in bold. ``Balanced'': letter accuracy averaged over the four gold letters, so a constant answer scores 25. Full table in Appendix~\ref{app:full}.}
+\label{tab:main}
+\end{table}
+
+\subsection{Against other Uzbek models}
+
+Table~\ref{tab:rivals} compares the model with seven openly released Uzbek models, each in its own chat format and with its best way of being asked. Three patterns stand out.
+
+First, the model wins on script conversion against every model, by 3 to 100 points of CER, and on FLORES Russian--Uzbek translation against the alloma models and Llama-3.2-1B-uz by 28 to 35 chrF++. The tokenizers of these four models have no Cyrillic letters: Russian input is deleted before the model sees it, so they cannot do these tasks at all. Against NeuronAI-2B and the two 7--8B fine-tunes the picture is mixed: in Uzbek\ra{}Russian it is ahead of NeuronAI-2B and Mistral-7B-Uz by 9 and 13 chrF++ and behind Llama-3.1-8B-Uz by 4, and in Russian\ra{}Uzbek it is behind all three by 1 to 4. It has the highest ROUGE-L of all models, which \S\ref{sec:discussion} qualifies.
+
+Second, it loses on knowledge and reading to every model of 2B parameters or more, by 11 to 41 points on MMLU-Uz, INCLUDE, Belebele and English MMLU, and on English--Uzbek translation by 4 to 9 chrF++. Against the two 1B models it is level or up to 6 points behind, and ahead of Llama-3.2-1B-uz on UzLiB.
+
+Third, it loses on text classification (sentiment and topics) to almost every model. Only the 1B models fit the 1\,GB budget: NeuronAI-2B, the strongest small model, is 1,274\,MB at Q4\_K\_M, and the 7--8B models are 4.4--4.9\,GB.
+
+% Source: reports/run_records/rivals-v1.1/comparison.json (scripts/build_rivals_report.py --sona-1):
+% Sona-1 from sft-eval-v1.1 and rivals-v1.1 (English requests), the other models from rivals-v1.0.
+\begin{table*}[t]
+\centering
+\small
+\setlength{\tabcolsep}{5pt}
+\begin{tabular}{@{}lr|rrrrrrr@{}}
+\toprule
+ & \sona{} & alloma & Llama & NeuronAI & alloma & Mistral & Llama & alloma \\
+ & & 1B & 1B-uz & 2B & 3B & 7B-Uz & 8B-Uz & 8B \\
+\midrule
+Parameters (B) & 1.00 & 1.24 & 1.24 & 1.88 & 3.21 & 7.25 & 8.03 & 8.03 \\
+Q4\_K\_M file (GB) & 0.81 & -- & -- & 1.27 & -- & 4.37 & 4.92 & -- \\
+\midrule
+\multicolumn{9}{@{}l}{\emph{Translation, FLORES chrF++}} \\
+ru\ra{}uz & 39.5 & 6.6\win & 7.6\win & 42.2\lose & 8.0\win & 43.6\lose & 40.5\lose & 11.2\win \\
+uz\ra{}ru & 37.0 & 1.9\win & 1.9\win & 28.5\win & 2.0\win & 24.0\win & 41.3\lose & 2.1\win \\
+en\ra{}uz & 41.0 & 39.8\win & 33.5\win & 46.4\lose & 47.6\lose & 49.6\lose & 46.9\lose & 50.2\lose \\
+uz\ra{}en & 48.6 & 41.8\win & 38.7\win & 53.0\lose & 52.3\lose & 55.8\lose & 54.4\lose & 57.6\lose \\
+\multicolumn{9}{@{}l}{\emph{Script CER, \% ($\downarrow$); summaries ROUGE-L}} \\
+Cyrillic\ra{}Latin & 2.1 & 97.8\win & 97.0\win & 5.1\win & 91.9\win & 10.2\win & 20.6\win & 102.3\win \\
+Latin\ra{}Cyrillic & 2.2 & 100.0\win & 97.6\win & 39.2\win & 93.5\win & 58.3\win & 59.3\win & 93.8\win \\
+Summaries & 17.6 & 9.5\win & 9.2\win & 13.4\win & 11.1\win & 13.2\win & 11.7\win & 14.2\win \\
+\multicolumn{9}{@{}l}{\emph{Knowledge and reading, \% (best of answer text and balanced letter)}} \\
+UzLiB & 62.2 & 60.9 & 58.2\win & 64.1\lose & 59.9\win & 64.8\lose & 57.4\win & 62.0 \\
+TUMLU-Uz & 28.2 & 25.7 & 29.1 & 31.9 & 28.3 & 32.1 & 33.6\lose & 30.4 \\
+MMLU-Uz & 28.1 & 28.5 & 31.2\lose & 45.8\lose & 41.8\lose & 44.3\lose & 46.0\lose & 48.3\lose \\
+INCLUDE-Uz & 30.4 & 31.9 & 36.4\lose & 48.0\lose & 41.0\lose & 47.3\lose & 46.8\lose & 45.8\lose \\
+Belebele-Uz & 31.9 & 35.8\lose & 33.9 & 72.6\lose & 57.8\lose & 64.2\lose & 69.8\lose & 72.0\lose \\
+MMLU-En & 33.6 & 34.5 & 35.7 & 53.9\lose & 52.0\lose & 57.3\lose & 66.9\lose & 60.2\lose \\
+\multicolumn{9}{@{}l}{\emph{Classification, accuracy \%}} \\
+Sentiment & 80.8 & 84.2\lose & 82.2 & 93.4\lose & 88.1\lose & 87.2\lose & 83.9\lose & 91.0\lose \\
+News topic & 18.2 & 43.8\lose & 44.1\lose & 48.6\lose & 53.5\lose & -- & -- & -- \\
+SIB-200 Uz & 50.0 & 53.4 & 44.6 & 63.2\lose & 62.7\lose & 76.0\lose & 79.9\lose & 71.1\lose \\
+\bottomrule
+\end{tabular}
+\caption{\sona{} against Uzbek models, each with its best way of being asked (a request in Uzbek, a request in English, or solved examples). {\scriptsize$\blacktriangle$}: \sona{} clearly better; {\scriptsize$\triangledown$}: \sona{} clearly worse (95\% paired bootstrap interval of the gap excludes zero); no mark: no clear difference. The 7--8B models ran in 16 bits and skipped the news topic test. Q4\_K\_M sizes are those of published files (\sona{}: ours); ``--'': no published file. Our unchecked in-domain translation and SMS sets are in Appendix~\ref{app:unchecked}. Models: \citet{alloma,bxod_llama,neuronai2b,behbudiy_models}.}
+\label{tab:rivals}
+\end{table*}
+
+\subsection{Fixing visible gaps}
+
+Reading c1's answers, we found gaps that users would notice first: it never named itself (and invented a person instead), confused ``tomorrow'' and ``yesterday'' in everyday sentences, ignored requests for short or detailed answers, and sometimes repeated an earlier answer in a conversation. The data added for \sona{} (\S\ref{sec:data}) targeted these gaps, and small development probes that we wrote ourselves suggest that it learned what was taught (Appendix~\ref{app:unchecked}). The probes are close to the training data and were scored by rules, not by people, so they are not evidence of how well this generalizes.
+
+\subsection{On the device}
+
+Converted to GGUF with llama.cpp, the Q4\_K\_M file is 806\,MB (Q4\_0 720\,MB, Q5\_K\_M 851\,MB) and raises Uzbek perplexity by 1.3\% over the 16-bit model. With weight repacking off, its peak memory on a laptop CPU (Apple M5, four threads) was 1.09\,GB at 2,048 and 1.10\,GB at 4,096 tokens of context, inside the 1.2\,GB budget. Restricted to the laptop's efficiency cores at background priority, peak memory ranged from 0.71 to 1.13\,GB over thread counts, context lengths and repacking settings. Speeds in this setting varied several-fold between identical runs, so we do not report them. We did not run the model on a phone: its speed, time to first token, memory use, battery drain and heat on real devices are unknown, and the budget above is a target, not a measured result.
+
+% =====================================================================================
+\section{Discussion}
+\label{sec:discussion}
+
+\paragraph{What CPT buys at 1B.} Half a billion tokens made the model a much better Uzbek language model, and fine-tuning turned that into translation and script conversion that beat a model five times larger. The same tokens did not add knowledge: the answer-text scores on knowledge and reading tests stayed near chance, as they are for the base model, and the models that do better on them are two to eight times larger and start from stronger English bases (English MMLU 53.9--66.9 against 33.6). At this size the adaptation teaches the language and its tasks, not facts about the world; an Uzbek assistant of this size should not be trusted with factual questions without retrieval.
+
+\paragraph{Remaining errors.} Reading \sona{}'s answers shows where the gains stop. In everyday translation, weekdays and relative days are the weak spot: ``the day before yesterday was Wednesday'' (Russian) became ``yesterday was Monday'', a forecast for tomorrow became one for today, and ``on Saturdays'' became a non-word. Asked how many regions Uzbekistan has, it answered 16 (there are 12, plus Karakalpakstan and Tashkent city), and asked whether it works without the internet, it said it needs a modem, although it runs offline. Errors of this kind look fluent, so a reader cannot spot them without checking.
+
+\paragraph{Trap 1: a skewed answer key.} In TUMLU-mini Uzbek 49.4\% of the gold answers are B. A model that favours B therefore scores far above chance with letters: Gemma~3~1B picked B for 56\% of the questions and scored 39.6, Mistral-7B-Uz picked it for 64\% and scored 45.6. After CPT our model favoured C and fell to 18.1, which looks like forgetting but is not: averaged over the four gold letters, the scores are 29.6, 26.2 and 28.2 for the base, CPT and final model, all near chance, and the answer-text scores barely move. We recommend reporting class-balanced letter accuracy next to plain accuracy whenever an answer key is uneven, in line with \citet{zheng2024selection}.
+
+\paragraph{Trap 2: tokenizers that delete Cyrillic.} The alloma models and Llama-3.2-1B-uz use tokenizers that have no Cyrillic letters and also delete the Uzbek modifier letters \textquoteleft{} and \textquoteright{} (their model cards ask users to type a placeholder instead). Given Russian or Cyrillic Uzbek, they see almost nothing, which explains their CER of 92--102\% and chrF++ of at most 12.3 on every Russian--Uzbek test. Uzbek is still written in Cyrillic by many people, so a tokenizer check in both scripts should precede any Uzbek evaluation.
+
+\paragraph{Trap 3: ROUGE rewards short leads.} \sona{} has the best summary ROUGE-L in Table~\ref{tab:rivals}, but its summaries are short leads, the style of its training targets (0.71 of the reference length on average, against 1.3--1.9 times for the other models), which ROUGE-L against a lead favours. A model judge (Claude Opus 5.5, Anthropic, through the API in December 2026) that read 60 summaries against their full articles found 48\% of them unfaithful (adding or contradicting facts) and only 32\% fully faithful; a stricter filter on the training summaries did not change this (45\% for c1). The summaries sound right and keep the topic but change a name, a number or an outcome, the failure described by \citet{maynez-etal-2020-faithfulness}. Extractive summaries, or a check of names and numbers against the source, seem necessary at this size.
+
+% =====================================================================================
+\section{Conclusion}
+
+We adapted Gemma~3~1B to Uzbek within a phone budget and free-tier compute. The result translates between Russian and Uzbek better than a 5B Uzbek model and converts between Latin and Cyrillic better than every released Uzbek model we tested, in an 806\,MB file. It does not know more than its base model, its summaries are unfaithful about half of the time, and it has been tested neither on a phone nor by native-speaker raters; those are the next steps. We hope the measurement traps we describe help others test Uzbek models fairly. The model is not publicly available at the time of writing: part of its training corpus is cleared for research use only.
+
+% =====================================================================================
+\section*{Limitations}
+
+\textbf{No human evaluation.} No native speaker rated the model's answers, so we make no claim about how natural or helpful they are; the main results rest on automatic metrics only. Summary faithfulness was judged by a model, not by people. The in-domain translation and SMS sets were written with the help of an LLM and never checked by a native speaker, which is why they are kept out of the main results. \textbf{No phone test.} The model was never run on a phone. Memory was measured on a laptop CPU; speed, time to first token, battery use and heat on phones are unknown, so it is not shown that the model is usable on the phones it was designed for. \textbf{One run.} Each configuration was trained once with one seed; the bootstrap intervals cover the choice of test rows, not training variance or prompt wording. \textbf{Test coverage.} FLORES-200 stands in for FLORES+, whose terms we had not yet accepted; COMET was not computed; MMLU, sentiment and news topics use 2,000-item samples. The script references come from the same rule-based converter as the training data, so another valid spelling counts as an error, and a 2026 law changed four letters of the Latin alphabet \citep{norbaev2026uzblimp}, which our model and tests do not cover. \textbf{Comparison.} The 7--8B models ran in 16 bits, which favours them over their phone-sized versions, and each model was asked in at most three ways; other prompts may change the ranking. \textbf{Missing tasks.} The model was not trained for SMS fraud detection or for safe answers, and its safety was not evaluated; it should not be used to judge messages or to answer medical, legal or financial questions.
+
+\section*{Ethical Considerations}
+
+\textbf{Data.} All sources were registered with their licences before use. The Ministry corpus states that copyright in its texts stays with their authors, so we used it for research only and the model is not offered commercially; an ablation shows it can be dropped at small cost. Phone, card, passport and personal ID numbers were masked; the Ministry corpus arrives with names masked, and the other names are mostly of public figures. The SMS messages of Appendix~\ref{app:unchecked} contain no real person's data. \textbf{Model terms.} \sona{} is a derivative of Gemma~3 and is subject to the Gemma Terms of Use and Prohibited Use Policy, which also ruled out generating scam texts with the teacher model. \textbf{Use of AI assistants.} An AI coding agent (Claude Code, Anthropic) wrote most of the code, planned and ran the experiments under the author's direction and with the author's approval at each stage, drafted the text of this paper, and drafted the in-domain translation and SMS sets of Appendix~\ref{app:unchecked}. The author read and revised the text, and every number in it is taken from logged run records; the author takes full responsibility for the methods, results and writing. Gemma~3~27B wrote training targets (\S\ref{sec:data}), and Claude Opus 5.5 judged summaries (\S\ref{sec:discussion}).
+
+\section*{Acknowledgements}
+
+As stated in the Ethical Considerations, an AI coding agent (Claude Code, Anthropic) wrote most of the code, ran the experiments under the author's direction and drafted this paper and two of the test sets; the author checked the text and every number against the run records. Training and evaluation ran on free Kaggle notebooks.
+
+\bibliography{anthology_refs,custom}
+
+% =====================================================================================
+\appendix
+
+\section{Full Scores}
+\label{app:full}
+
+% Source: reports/eval/sona-v1.0-candidate-2.md section 4; gaps of Sona-1 against c1:
+% scripts/compare_sona1_c1.py -> reports/run_records/sft-eval-v1.1/c1_vs_sona1.json.
+\begin{table*}[t]
+\centering
+\footnotesize
+\setlength{\tabcolsep}{3.6pt}
+\begin{tabular}{@{}lrrrrr|lrrrrr@{}}
+\toprule
+Test & Base & +CPT & c1 & \sona{} & Must. & Test & Base & +CPT & c1 & \sona{} & Must. \\
+\midrule
+UzLiB, letter & 25.4 & 27.7 & 28.2 & 27.6 & 24.4 & FLORES ru\ra{}uz & 14.8 & 13.3 & 39.2 & 38.7 & 29.5 \\
+UzLiB, text & 49.7 & 63.1 & 61.7 & 62.2 & 63.4 & FLORES uz\ra{}ru & 29.3 & 29.9 & 36.2 & 35.2 & 18.2 \\
+TUMLU, letter & 39.6 & 18.1 & 24.0 & 28.4 & 31.1 & FLORES en\ra{}uz & 19.6 & 33.7 & 40.7 & 40.6 & 32.2 \\
+TUMLU, text & 25.7 & 25.3 & 24.7 & 24.4 & 27.7 & FLORES uz\ra{}en & 38.4 & 41.7 & 48.0 & 47.0 & 28.8 \\
+MMLU-Uz, letter & 25.3 & 25.1 & 25.0 & 24.6 & 26.0 & BLEU en\ra{}uz & 1.4 & 6.9 & 11.2 & 11.0 & 5.7 \\
+MMLU-Uz, text & 27.3 & 28.3 & 27.4 & 28.1 & 30.3 & BLEU uz\ra{}en & 14.3 & 16.3 & 22.2 & 21.2 & 6.0 \\
+INCLUDE-Uz, letter & 26.3 & 23.6 & 27.8 & 33.0 & 30.7 & CER Cyr\ra{}Lat & 21.9 & 28.4 & 2.3 & 2.5 & 34.6 \\
+INCLUDE-Uz, text & 26.1 & 30.9 & 27.8 & 28.5 & 35.2 & CER Lat\ra{}Cyr & 27.1 & 17.0 & 2.3 & 2.2 & 91.0 \\
+Belebele-Uz, letter & 27.4 & 27.6 & 28.6 & 24.6 & 27.0 & ROUGE-L & 9.2 & 8.7 & 13.5 & 12.3 & 4.7 \\
+Belebele-Uz, text & 30.1 & 30.8 & 31.3 & 31.9 & 32.2 & BPB Uzbek Latin & 1.232 & 0.824 & 0.851 & 0.854 & 0.676 \\
+Sentiment, acc. & 55.5 & 75.8 & 81.0 & 80.8 & 78.8 & BPB Uzbek Cyrillic & 0.758 & 0.492 & 0.506 & 0.507 & 0.443 \\
+News topic, macro-F1 & 15.1 & 5.1 & 17.7 & 18.0 & 7.9 & BPB English & 0.782 & 0.782 & 0.790 & 0.790 & 1.001 \\
+SIB-200 Uz & 44.6 & 32.4 & 42.2 & 50.0 & 26.0 & BPB Russian & 0.515 & 0.507 & 0.518 & 0.517 & 0.529 \\
+MMLU-En, letter & 25.4 & 25.0 & 25.4 & 25.3 & 23.1 & RuMMLU, text & 28.0 & 26.9 & 26.5 & 26.3 & 27.0 \\
+MMLU-En, text & 36.4 & 34.3 & 32.9 & 33.6 & 30.5 & INCLUDE-Ru, text & 35.5 & 34.2 & 33.3 & 32.8 & 33.0 \\
+Belebele-En, text & 44.6 & 39.6 & 40.0 & 40.2 & 33.6 & Belebele-Ru, text & 38.7 & 36.4 & 36.3 & 37.2 & 35.1 \\
+SIB-200 En & 65.2 & 51.5 & 53.9 & 56.4 & 35.3 & SIB-200 Ru & 53.4 & 37.3 & 45.1 & 52.9 & 48.0 \\
+\bottomrule
+\end{tabular}
+\caption{All scores with the same few-shot prompts (\%, except bits per byte). c1: the earlier fine-tuned checkpoint. In a paired bootstrap (95\%), \sona{} is clearly better than c1 on SIB-200 Uzbek and Russian and on the TUMLU, INCLUDE-Uz and INCLUDE-Ru letter scores, and clearly worse on FLORES uz\ra{}ru and uz\ra{}en (by about 1 chrF++), on ROUGE-L and on the Belebele letter scores in Uzbek and English; no other gap is clear.}
+\label{tab:full}
+\end{table*}
+
+\paragraph{Chat mode.} Asked in its own chat format with an Uzbek instruction and no examples, \sona{} reaches FLORES chrF++ of 39.5 (ru\ra{}uz), 37.0 (uz\ra{}ru), 41.0 (en\ra{}uz) and 42.8 (uz\ra{}en), converts scripts with 2.08\% and 2.23\% CER, and summarizes with ROUGE-L 17.6.
+
+\section{Unchecked Test Sets and Development Probes}
+\label{app:unchecked}
+
+The two task sets below were written for this study with the help of an LLM, the coding agent named in the Ethical Considerations, and no native speaker has checked them; the probes of \S\ref{sec:results} are ours as well. We report them for completeness and draw no conclusions from them.
+
+\paragraph{In-domain translation.} 200 Russian--Uzbek sentence pairs from banking, government services, health, education, SMS and everyday life, with names and numbers marked, scored in both directions with chrF++. Asked in its chat format with an Uzbek instruction, \sona{} reaches 67.3 (ru\ra{}uz) and 58.4 (uz\ra{}ru) and keeps 98.0\% and 97.4\% of the numbers (96.7\% and 89.7\% of names and numbers). With its best way of being asked (67.3 and 58.5, the latter with an English request), it is level with NeuronAI-2B in Russian\ra{}Uzbek (66.3) and ahead of it in Uzbek\ra{}Russian (48.8), behind Mistral-7B-Uz in Russian\ra{}Uzbek (70.4) and far ahead of it in Uzbek\ra{}Russian (30.6), and ahead of Llama-3.1-8B-Uz in Russian\ra{}Uzbek (56.4) and level with it in Uzbek\ra{}Russian (61.2); the four models without Cyrillic letters score 4.7--12.3.
+
+\paragraph{SMS fraud.} 500 messages in Uzbek (Latin and Cyrillic) and Russian, labelled fraud (186), suspicious (103) or safe (211). \sona{} was not trained for this task: its fraud F1 is 20.9, and it flags a third of the safe messages. Against c1 (paired bootstrap), its F1 is clearly lower ($-$7.5) and it flags clearly fewer safe messages ($-$6.2); the in-domain translation gaps are not clear. Every model of 2B parameters or more is clearly better on this set (fraud F1 35.3--70.4); the two other 1B models are level with it (27.7 and 13.1).
+
+% Source: reports/eval/sona-v1.0-candidate-2.md section 4 (few-shot prompts, as Table 7).
+\begin{table}[h]
+\centering
+\small
+\setlength{\tabcolsep}{3.2pt}
+\begin{tabular}{@{}lrrrrr@{}}
+\toprule
+ & Base & +CPT & c1 & \sona{} & Must. \\
+\midrule
+In-domain ru\ra{}uz & 20.9 & 27.3 & 63.4 & 65.0 & 46.1 \\
+In-domain uz\ra{}ru & 44.5 & 49.9 & 56.4 & 55.6 & 34.5 \\
+SMS fraud F1 & 19.1 & 8.8 & 28.4 & 20.9 & 51.5 \\
+SMS safe flagged ($\downarrow$) & 95.3 & 31.3 & 38.9 & 32.7 & 95.3 \\
+\bottomrule
+\end{tabular}
+\caption{Unchecked test sets, same few-shot prompts as Table~\ref{tab:full} (chrF++ and \%).}
+\label{tab:unchecked}
+\end{table}
+
+\paragraph{Development probes.} Table~\ref{tab:probes} gives the probes behind \S\ref{sec:results}, run on the Q4\_K\_M file: \sona{} gave its own name in 95\% of answers (85\% without a system prompt), got 87\% of time words right in 44 held-out everyday sentences (61\% for c1), and kept brief answers under 25 words and detailed ones over 60 words in 93\% of cases (0\% for c1).
+
+% Source: reports/eval/sona-v1.0-candidate-2.md section 2 (probes-v1, judge-summaries-v1).
+\begin{table}[h]
+\centering
+\small
+\setlength{\tabcolsep}{4pt}
+\begin{tabular}{@{}lrr@{}}
+\toprule
+Probe (items) & c1 & \sona{} \\
+\midrule
+Gives its own name (20) & 0 & 95 \\
+\quad without system prompt (20) & 0 & 85 \\
+Time words right (46 in 44 sentences) & 61 & 87 \\
+Brief answer $\le$25 words (15) & 0 & 93 \\
+Detailed answer $\ge$60 words (15) & 0 & 93 \\
+Summary unfaithful, judge (60) & 45 & 48 \\
+\bottomrule
+\end{tabular}
+\caption{Development probes on the Q4\_K\_M file (\%), written by us and scored by rules. The summary row is the model judge of \S\ref{sec:discussion}.}
+\label{tab:probes}
+\end{table}
+
+
+\section{Compute}
+
+Base model comparison and all evaluations ran on the same Kaggle notebooks. Training compute in T4 GPU-hours: ablations 84.5, continued pretraining 137.5, fine-tuning of \sona{} 6.5 (c1: 6.4). Writing the teacher data with Gemma~3~27B took about 37 further session-hours, and the rival comparison 28.4 session-hours (56.9 GPU-hours), plus 0.3 session-hours to ask \sona{} the English requests of that comparison.
+
+\end{document}

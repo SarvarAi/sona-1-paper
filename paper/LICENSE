@@ -1,0 +1,8 @@
+The paper "What a 1B Model Gains and Loses: Adapting Gemma 3 to Uzbek under an On-Device
+Budget" by Sarvar Islamov (sona-1.pdf and its LaTeX sources main.tex, authors.tex,
+custom.bib and figures/) is licensed under the Creative Commons Attribution 4.0
+International License. To view a copy of this license, visit
+https://creativecommons.org/licenses/by/4.0/
+
+The ACL style files acl.sty and acl_natbib.bst and the bibliography entries in
+anthology_refs.bib keep their own terms.

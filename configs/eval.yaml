@@ -1,0 +1,309 @@
+# The public benchmark part of the paper's test suite, with the models anyone can download.
+#
+#   python scripts/run_eval.py --model gemma-3-1b-pt --limit 8      # a quick check
+#   python scripts/run_eval.py --model gemma-3-1b-pt                # the full run
+#
+# The tasks, prompts, example answers ("shots"), subsets and seed are those of the paper's
+# runs, so the same model gives the same questions; scores can still move by a few tenths
+# with another GPU, library version or batch size. Sona-1 itself is not public and is not
+# listed. Gemma 3 is gated on Hugging Face: accept its terms there and log in first.
+#
+# Multiple choice is scored by the log-likelihood of each answer letter and of each answer
+# text ("cloze"); classification by the likelihood of each label; translation by greedy
+# generation and chrF++. The chat_* tasks send the same requests in the model's own chat
+# format (paper, Appendix: chat mode), in Uzbek and in English.
+#
+# Prompts use the official Uzbek letters ʻ (U+02BB) and ʼ (U+02BC). Model outputs and
+# references are compared with all Uzbek apostrophe variants mapped to one sign.
+
+run_id: public-v1.0
+eval_dir: data/eval/eval-v1.0-public
+seed: 42
+
+model_defaults:
+  max_length: 4096
+  batch_tokens: 16384
+  logits_budget_gb: 3.0
+  max_batch_size: 64
+  generation_batch_tokens: 32768
+
+# role: base (the model Sona-1 was trained from) or baseline (other Uzbek models).
+# Revisions are pinned commits on Hugging Face.
+models:
+  - name: gemma-3-1b-pt
+    repo: google/gemma-3-1b-pt
+    revision: fcf18a2a879aab110ca39f8bffbccd5d49d8eb29
+    role: base
+    licence: gemma
+    gated: true
+    # Plain float16 overflows (non-finite logits); weights stay in float32 and matrix
+    # products run in float16: the same loss as float32 on the check texts.
+    dtype: autocast_float16
+  - name: mustaqillm
+    repo: NeuronUz/MustaqiLLM
+    revision: b2e14eee7a953e1228f2b98354d7fa144e0b07d6
+    role: baseline
+    licence: apache-2.0
+    # Ships its own model code (5 files: torch and transformers only, no network, file or
+    # process access beyond reading YAML presets; reviewed at this revision).
+    trust_remote_code: true
+    settings:
+      batch_tokens: 4096
+      logits_budget_gb: 1.0
+      max_batch_size: 16
+      generation_batch_tokens: 8192
+      # Its code rejects arguments that generate() passes in recent transformers, so it uses
+      # the greedy loop of src/sona/eval/lm.py (the same output as generate() where both run).
+      generation: greedy_loop
+      load_on_device: true
+  - name: alloma-1b-instruct
+    repo: uzlm/alloma-1B-Instruct
+    revision: 85f5989ce6d7a982df683ff0e638ebf22830e11a
+    role: baseline
+    licence: llama3.2
+    settings: &alloma
+      # The card asks to write Uzbek apostrophes as "APST" before the tokenizer and to turn
+      # them back in the answer. Its tokenizer has no Cyrillic: Russian and Cyrillic text is
+      # deleted before the model sees it, so those tasks show that limit.
+      text_filter: apst
+      # The prompt of the model card, which is not the stock Llama template.
+      chat_format: "<|start_header_id|>system<|end_header_id|>\nYou are a helpful assistant<|eot_id|>\
+        <|start_header_id|>user<|end_header_id|>\n{message}<|eot_id|>\
+        <|start_header_id|>assistant<|end_header_id|>"
+  - name: alloma-3b-instruct
+    repo: uzlm/alloma-3B-Instruct
+    revision: f8261c1c6ff62242269bd9e86521e9bc43695122
+    role: baseline
+    licence: llama3.2
+    # Batched and single scores differ by up to 0.07 in float16 here (trial run), just over the
+    # default limit of 0.05, which would turn batching off and take days. Llama handles padding
+    # exactly, so this is rounding; the trial's unbatched answers are the check for the full run.
+    padding_tolerance: 0.1
+    settings: *alloma
+  - name: llama-3.2-1b-instruct-uz      # its card calls it deprecated in favour of alloma-1B
+    repo: bxod/Llama-3.2-1B-Instruct-uz
+    revision: 31d642fffb594c75c7379c72de866aefc2ca61d6
+    role: baseline
+    licence: llama3.2
+    settings: *alloma
+  - name: neuronai-2b
+    repo: NeuronUz/NeuronAI-2B
+    revision: f99a82c58fe689772a12c4a2a76b83fe22dc2d90
+    role: baseline
+    licence: apache-2.0
+    settings:
+      # Its template with enable_thinking=False, as the card recommends.
+      chat_format: "<|im_start|>user\n{message}<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
+  - name: alloma-8b-instruct
+    repo: uzlm/alloma-8B-Instruct
+    revision: 5538cbfc2adce5c815e5ecea17845753526c4a6a
+    role: baseline
+    licence: llama3.1
+    device_map: auto
+    settings:
+      <<: *alloma
+      batch_tokens: 8192
+      logits_budget_gb: 2.0
+  - name: llama-3.1-8b-instruct-uz
+    repo: behbudiy/Llama-3.1-8B-Instruct-Uz
+    revision: a3df2de52950c8f2427245acc7c18907c7d79964
+    role: baseline
+    licence: llama3.1
+    device_map: auto
+    # The main files are the merged model (checked against the stock Llama weights); the
+    # adapter next to them would be applied a second time.
+    ignore_files: ["adapter_*"]
+    settings:
+      batch_tokens: 8192
+      logits_budget_gb: 2.0
+      chat_format: "<|start_header_id|>user<|end_header_id|>\n\n{message}<|eot_id|>\
+        <|start_header_id|>assistant<|end_header_id|>\n\n"
+  - name: mistral-7b-instruct-uz
+    repo: behbudiy/Mistral-7B-Instruct-Uz
+    revision: 9db2edf0bbe2405f7b5b485ea5ee4f449b4282b5
+    role: baseline
+    licence: apache-2.0
+    device_map: auto
+    ignore_files: ["consolidated.safetensors"]   # the same weights in Mistral's own format
+    settings:
+      batch_tokens: 8192
+      logits_budget_gb: 2.0
+      chat_format: "[INST] {message}[/INST]"
+
+
+templates:
+  lang_names: {en: English, uz: Uzbek, ru: Russian}
+  mc:
+    uz:
+      header: "Quyidagi test savollariga toʻgʻri javobni tanlang.\n\n"
+      context: "Matn: {context}\n"
+      question: "Savol: {question}\n"
+      answer: "Javob:"
+    ru:
+      header: "Выберите правильный ответ на вопросы теста.\n\n"
+      context: "Текст: {context}\n"
+      question: "Вопрос: {question}\n"
+      answer: "Ответ:"
+    en:
+      header: "The following are multiple choice questions. Choose the correct answer.\n\n"
+      context: "Passage: {context}\n"
+      question: "Question: {question}\n"
+      answer: "Answer:"
+
+tasks:
+  # ---- Uzbek knowledge (T1)
+  - {name: uzlib, kind: mc, lang: uz, test: benchmarks/uzlib.test.jsonl,
+     shots: 5, shots_from: test, shot_group: subject}
+  - {name: tumlu_uz, kind: mc, lang: uz, test: benchmarks/tumlu_uz.test.jsonl,
+     shots: 5, shots_from: benchmarks/tumlu_uz.dev.jsonl, shot_group: subject}
+  - {name: mmlu_uz, kind: mc, lang: uz, test: benchmarks/mmlu_uz.test.jsonl,
+     subset: 2000, stratify: subject, sample_key: mmlu, pair_by: mmlu_native_id,
+     shots: 5, shots_from: benchmarks/mmlu_uz.dev.jsonl, shot_group: subject}
+  - {name: include_uz, kind: mc, lang: uz, test: benchmarks/include_uz.test.jsonl,
+     shots: 5, shots_from: benchmarks/include_uz.dev.jsonl, shot_group: subject}
+  - {name: belebele_uz, kind: mc, lang: uz, test: benchmarks/belebele_uz.test.jsonl,
+     shots: 3, shots_from: test}
+  # ---- English and Russian (what continued pretraining must not lose)
+  - {name: mmlu_en, kind: mc, lang: en, test: benchmarks/mmlu_en.test.jsonl,
+     subset: 2000, stratify: subject, sample_key: mmlu, pair_by: mmlu_native_id,
+     shots: 5, shots_from: benchmarks/mmlu_en.dev.jsonl, shot_group: subject}
+  - {name: belebele_en, kind: mc, lang: en, test: benchmarks/belebele_en.test.jsonl,
+     shots: 3, shots_from: test}
+  - {name: rummlu, kind: mc, lang: ru, test: benchmarks/rummlu.test.jsonl,
+     subset: 2000, stratify: subject,
+     shots: 5, shots_from: benchmarks/rummlu.dev.jsonl, shot_group: subject}
+  - {name: include_ru, kind: mc, lang: ru, test: benchmarks/include_ru.test.jsonl,
+     shots: 5, shots_from: benchmarks/include_ru.dev.jsonl, shot_group: subject}
+  - {name: belebele_ru, kind: mc, lang: ru, test: benchmarks/belebele_ru.test.jsonl,
+     shots: 3, shots_from: test}
+
+  # ---- Uzbek understanding
+  - name: sentiment
+    kind: classify
+    test: benchmarks/sentiment.test.jsonl
+    subset: 2000
+    stratify: label
+    shots: 4
+    shots_from: benchmarks/sentiment.dev.jsonl
+    template:
+      header: "Quyidagi sharhlarning kayfiyatini aniqlang: ijobiy yoki salbiy.\n\n"
+      text: "Sharh: {text}\n"
+      answer: "Kayfiyat:"
+      max_words: 150
+      shot_max_words: 40
+    labels: {positive: ijobiy, negative: salbiy}
+  - name: news_topic
+    kind: classify
+    test: benchmarks/news_topic.test5k.jsonl
+    subset: 2000
+    stratify: label
+    shots: 2
+    shots_from: benchmarks/news_topic.dev.jsonl
+    template:
+      header: "Yangilik matnining mavzusini aniqlang. Mavzular: siyosat, iqtisodiyot, sport,
+        texnologiya, salomatlik, madaniyat, taʼlim, ekologiya, oila va jamiyat, xorijiy
+        yangiliklar.\n\n"
+      text: "Matn: {text}\n"
+      answer: "Mavzu:"
+      max_words: 150
+      shot_max_words: 60
+    labels:
+      Siyosat: siyosat
+      Iqtisodiyot: iqtisodiyot
+      Sport: sport
+      Texnologiya: texnologiya
+      Salomatlik: salomatlik
+      Madaniyat: madaniyat
+      "Ta'lim": taʼlim
+      Ekologiya: ekologiya
+      Oila va Jamiyat: oila va jamiyat
+      Xorijiy Yangiliklar: xorijiy yangiliklar
+  - name: sib200_uz
+    kind: classify
+    test: benchmarks/sib200_uz.test.jsonl
+    shots: 3
+    shots_from: benchmarks/sib200_uz.dev.jsonl
+    template:
+      header: "Gapning mavzusini aniqlang. Mavzular: fan va texnologiya, sayohat, siyosat,
+        sport, salomatlik, koʻngilochar, geografiya.\n\n"
+      text: "Gap: {text}\n"
+      answer: "Mavzu:"
+    labels:
+      science/technology: fan va texnologiya
+      travel: sayohat
+      politics: siyosat
+      sports: sport
+      health: salomatlik
+      entertainment: koʻngilochar
+      geography: geografiya
+  - name: sib200_ru
+    kind: classify
+    test: benchmarks/sib200_ru.test.jsonl
+    shots: 3
+    shots_from: benchmarks/sib200_ru.dev.jsonl
+    template:
+      header: "Определите тему предложения. Темы: наука и технологии, путешествия, политика,
+        спорт, здоровье, развлечения, география.\n\n"
+      text: "Предложение: {text}\n"
+      answer: "Тема:"
+    labels:
+      science/technology: наука и технологии
+      travel: путешествия
+      politics: политика
+      sports: спорт
+      health: здоровье
+      entertainment: развлечения
+      geography: география
+  - name: sib200_en
+    kind: classify
+    test: benchmarks/sib200_en.test.jsonl
+    shots: 3
+    shots_from: benchmarks/sib200_en.dev.jsonl
+    template:
+      header: "Identify the topic of the sentence. Topics: science/technology, travel,
+        politics, sports, health, entertainment, geography.\n\n"
+      text: "Sentence: {text}\n"
+      answer: "Topic:"
+    labels:
+      science/technology: science/technology
+      travel: travel
+      politics: politics
+      sports: sports
+      health: health
+      entertainment: entertainment
+      geography: geography
+
+  # ---- T2 translation (FLORES-200 devtest stands in for the gated FLORES+)
+  - name: flores200
+    kind: translate
+    test: benchmarks/flores200.devtest.jsonl
+    shots: 3
+    shots_from: benchmarks/flores200.dev.jsonl
+    shot_max_words: 25
+    directions: [[ru, uz], [uz, ru], [en, uz], [uz, en]]
+    max_new_tokens: 256
+
+  # ---- The same translation requests in each model's chat format (no system prompt)
+  - name: chat_flores200
+    kind: translate
+    test: benchmarks/flores200.devtest.jsonl
+    directions: [[ru, uz], [uz, ru], [en, uz], [uz, en]]
+    max_new_tokens: 256
+    chat:
+      instructions: &translate
+        ru-uz: "Quyidagi matnni rus tilidan oʻzbek tiliga tarjima qiling:\n\n{text}"
+        uz-ru: "Quyidagi matnni oʻzbek tilidan rus tiliga tarjima qiling:\n\n{text}"
+        en-uz: "Quyidagi matnni ingliz tilidan oʻzbek tiliga tarjima qiling:\n\n{text}"
+        uz-en: "Quyidagi matnni oʻzbek tilidan ingliz tiliga tarjima qiling:\n\n{text}"
+  # The same requests in English, which some models follow better.
+  - name: chaten_flores200
+    kind: translate
+    test: benchmarks/flores200.devtest.jsonl
+    directions: [[ru, uz], [uz, ru], [en, uz], [uz, en]]
+    max_new_tokens: 256
+    chat:
+      instructions: &translate_en
+        ru-uz: "Translate the following text from Russian into Uzbek (Latin script). Output only the translation.\n\n{text}"
+        uz-ru: "Translate the following text from Uzbek into Russian. Output only the translation.\n\n{text}"
+        en-uz: "Translate the following text from English into Uzbek (Latin script). Output only the translation.\n\n{text}"
+        uz-en: "Translate the following text from Uzbek into English. Output only the translation.\n\n{text}"
